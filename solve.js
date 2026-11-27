@@ -89,19 +89,32 @@ function middleRuns(A, a0, a1, B, b0, b1, addRun) {
     return;
   }
 
-  // rows[d] is the frontier after d edits: rows[d][k + d] is the
-  // furthest number of old lines a path of d edits consumes on
-  // diagonal k (after its snake), or -1 when no such path exists.
+  // The frontier after d edits, kept for every d so the winning path
+  // can be walked backwards afterwards. All rows live in one flat
+  // typed array: row d starts at offset d * (d + 5) / 2 and holds the
+  // d + 1 reachable diagonals in slot j = (k + d) / 2 — the furthest
+  // number of old lines a path of d edits consumes on diagonal k
+  // (after its snake), stored as that number plus one, so 0 marks
+  // "no such path" — plus one guard slot at index d + 1 that always
+  // holds 0, so the step loop can read the insertion predecessor at
+  // slot j unconditionally (at j = d that read lands on the previous
+  // row's guard). When both middles fit in a Uint16 (the stored
+  // maximum is aLen + 1), the buffer is a Uint16Array and the rows
+  // take half the memory traffic; larger middles use an Int32Array
+  // with the same encoding. The buffer is sized for capD rows and
+  // doubled (contents copied) when the search runs past it, so
+  // allocation happens a handful of times, not once per row.
   const Am = A.subarray(a0, a1);
   const Bm = B.subarray(b0, b1);
-  const rows = [];
+  const SnapArr = aLen <= 65534 && bLen <= 65534 ? Uint16Array : Int32Array;
+  let capD = 2048;
+  let snap = new SnapArr((capD * (capD + 5)) / 2 + capD + 2);
   {
     // d = 0: the snake from the start, no edits yet.
     let x = 0;
     while (x < aLen && x < bLen && Am[x] === Bm[x]) x++;
-    const row0 = new Int32Array(1);
-    row0[0] = x;
-    rows.push(row0);
+    snap[0] = x + 1;
+    snap[1] = 0;
     if (x >= aLen && x >= bLen) {
       addRun(KEEP, x);
       return;
@@ -111,29 +124,39 @@ function middleRuns(A, a0, a1, B, b0, b1, addRun) {
   let endK = 0;
   const maxD = aLen + bLen;
   for (let d = 1; d <= maxD && D < 0; d++) {
-    const prev = rows[d - 1];
-    const cur = new Int32Array(2 * d + 1);
-    rows.push(cur);
+    if (d > capD) {
+      capD = Math.max(d, capD * 2);
+      const grown = new SnapArr((capD * (capD + 5)) / 2 + capD + 2);
+      grown.set(snap);
+      snap = grown;
+    }
+    const prevOff = ((d - 1) * (d + 4)) / 2;
+    const curOff = (d * (d + 5)) / 2;
     // Predecessors in the previous row: the deletion's path sits on
-    // diagonal k - 1 (index i - 2), the insertion's on k + 1 (index
-    // i). The slot read as one step's vIns is the next step's vDel,
-    // so it is carried over instead of read twice. The forward pass
-    // only needs each step's furthest reach: with both moves valid
-    // that is max(vDel + 1, vIns) — the reference's comparison of
-    // vDel against vIns - 1 picks the same value; which predecessor
-    // won is re-derived from the stored rows during the backtrack.
-    let vDel = -1;
-    for (let k = -d, i = 0; k <= d; k += 2, i += 2) {
-      const vIns = k < d ? prev[i] : -1;
+    // diagonal k - 1 (slot j - 1), the insertion's on k + 1 (slot j).
+    // The slot read as one step's vIns is the next step's vDel, so it
+    // is carried over instead of read twice. The forward pass only
+    // needs each step's furthest reach: with both moves valid that is
+    // the larger of the two candidates' reaches — the same value the
+    // reference's comparison (deletion reach against insertion reach
+    // minus one, in stored terms) picks; which predecessor won is
+    // re-derived from the stored rows during the backtrack.
+    let vDel = 0;
+    for (let k = -d, j = 0; k <= d; k += 2, j++) {
+      const vIns = snap[prevOff + j];
       // A move is a candidate only when it stays inside both texts:
-      // the deletion needs one more old line (vDel < aLen), the
-      // insertion one more new line (its new position vIns - 1 - k
-      // must be < bLen).
+      // the deletion needs one more old line, the insertion one more
+      // new line. In stored (x + 1) terms the deletion candidate's
+      // reach is vDel itself — the predecessor's stored reach is its
+      // x plus one, which is exactly where one more old line lands —
+      // valid while vDel <= aLen; the insertion candidate's reach is
+      // vIns - 1, valid while its new position vIns - 2 - k < bLen.
       let x = -1;
-      if (vDel >= 0 && vDel < aLen) x = vDel + 1;
-      if (vIns >= 0 && vIns - 1 - k < bLen && vIns > x) x = vIns;
+      if (vDel > 0 && vDel <= aLen) x = vDel;
+      const xi = vIns - 1;
+      if (xi >= 0 && xi - 1 - k < bLen && xi > x) x = xi;
       if (x < 0) {
-        cur[i] = -1;
+        snap[curOff + j] = 0;
         vDel = vIns;
         continue;
       }
@@ -143,7 +166,7 @@ function middleRuns(A, a0, a1, B, b0, b1, addRun) {
         x++;
         y++;
       }
-      cur[i] = x;
+      snap[curOff + j] = x + 1;
       vDel = vIns;
       if (x >= aLen && y >= bLen) {
         D = d;
@@ -151,6 +174,7 @@ function middleRuns(A, a0, a1, B, b0, b1, addRun) {
         break;
       }
     }
+    snap[curOff + d + 1] = 0;
   }
   if (D < 0) throw new Error('diff: the search ended without reaching both ends');
 
@@ -163,10 +187,10 @@ function middleRuns(A, a0, a1, B, b0, b1, addRun) {
   let y = bLen;
   let k = endK;
   for (let d = D, t = 0; d >= 1; d--, t++) {
-    const prev = rows[d - 1];
-    const i = k + d;
-    const vDel = i > 0 ? prev[i - 2] : -1;
-    const vIns = k < d ? prev[i] : -1;
+    const prevOff = ((d - 1) * (d + 4)) / 2;
+    const j = (k + d) / 2;
+    const vDel = (j > 0 ? snap[prevOff + j - 1] : 0) - 1;
+    const vIns = (k < d ? snap[prevOff + j] : 0) - 1;
     const canDel = vDel >= 0 && vDel < aLen;
     const canIns = vIns >= 0 && vIns - 1 - k < bLen;
     let x0;
